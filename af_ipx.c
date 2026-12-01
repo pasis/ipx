@@ -56,6 +56,7 @@
 #include <net/datalink.h>
 #include <net/tcp_states.h>
 #include <net/net_namespace.h>
+#include <net/netns/generic.h>
 
 #include <linux/uaccess.h>
 
@@ -75,9 +76,6 @@
 
 /* Configuration Variables */
 static unsigned char ipxcfg_max_hops = 16;
-static char ipxcfg_auto_select_primary;
-static char ipxcfg_auto_create_interfaces;
-int sysctl_ipx_pprop_broadcasting = 1;
 
 /* Global Variables */
 static struct datalink_proto *p8022_datalink;
@@ -87,35 +85,38 @@ static struct datalink_proto *pSNAP_datalink;
 
 static const struct proto_ops ipx_dgram_ops;
 
-LIST_HEAD(ipx_interfaces);
-DEFINE_SPINLOCK(ipx_interfaces_lock);
+/* Per network namespace state (struct ipx_net) */
+static unsigned int ipx_net_id __read_mostly;
 
-struct ipx_interface *ipx_primary_net;
-struct ipx_interface *ipx_internal_net;
+struct ipx_net *ipx_pernet(struct net *net)
+{
+	return net_generic(net, ipx_net_id);
+}
 
-struct ipx_interface *ipx_interfaces_head(void)
+struct ipx_interface *ipx_interfaces_head(struct ipx_net *in)
 {
 	struct ipx_interface *rc = NULL;
 
-	if (!list_empty(&ipx_interfaces))
-		rc = list_entry(ipx_interfaces.next,
+	if (!list_empty(&in->interfaces))
+		rc = list_entry(in->interfaces.next,
 				struct ipx_interface, node);
 	return rc;
 }
 
-static void ipxcfg_set_auto_select(char val)
+static void ipxcfg_set_auto_select(struct ipx_net *in, char val)
 {
-	ipxcfg_auto_select_primary = val;
-	if (val && !ipx_primary_net)
-		ipx_primary_net = ipx_interfaces_head();
+	in->auto_select_primary = val;
+	if (val && !in->primary_net)
+		in->primary_net = ipx_interfaces_head(in);
 }
 
-static int ipxcfg_get_config_data(struct ipx_config_data __user *arg)
+static int ipxcfg_get_config_data(struct ipx_net *in,
+				  struct ipx_config_data __user *arg)
 {
 	struct ipx_config_data vals;
 
-	vals.ipxcfg_auto_create_interfaces = ipxcfg_auto_create_interfaces;
-	vals.ipxcfg_auto_select_primary	   = ipxcfg_auto_select_primary;
+	vals.ipxcfg_auto_create_interfaces = in->auto_create_interfaces;
+	vals.ipxcfg_auto_select_primary	   = in->auto_select_primary;
 
 	return copy_to_user(arg, &vals, sizeof(vals)) ? -EFAULT : 0;
 }
@@ -155,21 +156,22 @@ static void ipx_destroy_socket(struct sock *sk)
  * IPX interface is defined by a physical device and a frame type.
  */
 
-/* ipxitf_clear_primary_net has to be called with ipx_interfaces_lock held */
+/* ipxitf_clear_primary_net has to be called with in->interfaces_lock held */
 
-static void ipxitf_clear_primary_net(void)
+static void ipxitf_clear_primary_net(struct ipx_net *in)
 {
-	ipx_primary_net = NULL;
-	if (ipxcfg_auto_select_primary)
-		ipx_primary_net = ipx_interfaces_head();
+	in->primary_net = NULL;
+	if (in->auto_select_primary)
+		in->primary_net = ipx_interfaces_head(in);
 }
 
-static struct ipx_interface *__ipxitf_find_using_phys(struct net_device *dev,
+static struct ipx_interface *__ipxitf_find_using_phys(struct ipx_net *in,
+						      struct net_device *dev,
 						      __be16 datalink)
 {
 	struct ipx_interface *i;
 
-	list_for_each_entry(i, &ipx_interfaces, node)
+	list_for_each_entry(i, &in->interfaces, node)
 		if (i->if_dev == dev && i->if_dlink_type == datalink)
 			goto out;
 	i = NULL;
@@ -177,38 +179,39 @@ out:
 	return i;
 }
 
-static struct ipx_interface *ipxitf_find_using_phys(struct net_device *dev,
+static struct ipx_interface *ipxitf_find_using_phys(struct ipx_net *in,
+						    struct net_device *dev,
 						    __be16 datalink)
 {
 	struct ipx_interface *i;
 
-	spin_lock_bh(&ipx_interfaces_lock);
-	i = __ipxitf_find_using_phys(dev, datalink);
+	spin_lock_bh(&in->interfaces_lock);
+	i = __ipxitf_find_using_phys(in, dev, datalink);
 	if (i)
 		ipxitf_hold(i);
-	spin_unlock_bh(&ipx_interfaces_lock);
+	spin_unlock_bh(&in->interfaces_lock);
 	return i;
 }
 
-struct ipx_interface *ipxitf_find_using_net(__be32 net)
+struct ipx_interface *ipxitf_find_using_net(struct ipx_net *in, __be32 net)
 {
 	struct ipx_interface *i;
 
-	spin_lock_bh(&ipx_interfaces_lock);
+	spin_lock_bh(&in->interfaces_lock);
 	if (net) {
-		list_for_each_entry(i, &ipx_interfaces, node)
+		list_for_each_entry(i, &in->interfaces, node)
 			if (i->if_netnum == net)
 				goto hold;
 		i = NULL;
 		goto unlock;
 	}
 
-	i = ipx_primary_net;
+	i = in->primary_net;
 	if (i)
 hold:
 		ipxitf_hold(i);
 unlock:
-	spin_unlock_bh(&ipx_interfaces_lock);
+	spin_unlock_bh(&in->interfaces_lock);
 	return i;
 }
 
@@ -279,6 +282,7 @@ found:
 
 static void __ipxitf_down(struct ipx_interface *intrfc)
 {
+	struct ipx_net *in = intrfc->if_ipxn;
 	struct sock *s;
 	struct hlist_node *t;
 
@@ -304,10 +308,10 @@ static void __ipxitf_down(struct ipx_interface *intrfc)
 	list_del(&intrfc->node);
 
 	/* remove this interface from *special* networks */
-	if (intrfc == ipx_primary_net)
-		ipxitf_clear_primary_net();
-	if (intrfc == ipx_internal_net)
-		ipx_internal_net = NULL;
+	if (intrfc == in->primary_net)
+		ipxitf_clear_primary_net(in);
+	if (intrfc == in->internal_net)
+		in->internal_net = NULL;
 
 	if (intrfc->if_dev)
 		dev_put(intrfc->if_dev);
@@ -316,9 +320,11 @@ static void __ipxitf_down(struct ipx_interface *intrfc)
 
 void ipxitf_down(struct ipx_interface *intrfc)
 {
-	spin_lock_bh(&ipx_interfaces_lock);
+	struct ipx_net *in = intrfc->if_ipxn;
+
+	spin_lock_bh(&in->interfaces_lock);
 	__ipxitf_down(intrfc);
-	spin_unlock_bh(&ipx_interfaces_lock);
+	spin_unlock_bh(&in->interfaces_lock);
 }
 
 static void __ipxitf_put(struct ipx_interface *intrfc)
@@ -331,36 +337,37 @@ static int ipxitf_device_event(struct notifier_block *notifier,
 				unsigned long event, void *ptr)
 {
 	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
+	struct ipx_net *in;
 	struct ipx_interface *i, *tmp;
-
-	if (!net_eq(dev_net(dev), &init_net))
-		return NOTIFY_DONE;
 
 	if (event != NETDEV_DOWN && event != NETDEV_UP)
 		goto out;
 
-	spin_lock_bh(&ipx_interfaces_lock);
-	list_for_each_entry_safe(i, tmp, &ipx_interfaces, node)
+	/* the device's namespace; a device moving to another one goes
+	 * down in the old one first */
+	in = ipx_pernet(dev_net(dev));
+	spin_lock_bh(&in->interfaces_lock);
+	list_for_each_entry_safe(i, tmp, &in->interfaces, node)
 		if (i->if_dev == dev) {
 			if (event == NETDEV_UP)
 				ipxitf_hold(i);
 			else
 				__ipxitf_put(i);
 		}
-	spin_unlock_bh(&ipx_interfaces_lock);
+	spin_unlock_bh(&in->interfaces_lock);
 out:
 	return NOTIFY_DONE;
 }
 
 
-static __exit void ipxitf_cleanup(void)
+static void ipxitf_cleanup(struct ipx_net *in)
 {
 	struct ipx_interface *i, *tmp;
 
-	spin_lock_bh(&ipx_interfaces_lock);
-	list_for_each_entry_safe(i, tmp, &ipx_interfaces, node)
+	spin_lock_bh(&in->interfaces_lock);
+	list_for_each_entry_safe(i, tmp, &in->interfaces, node)
 		__ipxitf_put(i);
-	spin_unlock_bh(&ipx_interfaces_lock);
+	spin_unlock_bh(&in->interfaces_lock);
 }
 
 static void ipxitf_def_skb_handler(struct sock *sock, struct sk_buff *skb)
@@ -408,7 +415,7 @@ static int ipxitf_demux_socket(struct ipx_interface *intrfc,
 			ipxitf_def_skb_handler(s, skb1);
 
 			/* On an external interface, one socket can listen */
-			if (intrfc != ipx_internal_net)
+			if (intrfc != intrfc->if_ipxn->internal_net)
 				break;
 		}
 	}
@@ -463,11 +470,12 @@ static int ipxitf_demux_socket(struct ipx_interface *intrfc,
 			       struct sk_buff *skb, int copy)
 {
 	struct ipxhdr *ipx = ipx_hdr(skb);
+	struct ipx_interface *primary = intrfc->if_ipxn->primary_net;
 	struct sock *sock1 = NULL, *sock2 = NULL;
 	struct sk_buff *skb1 = NULL, *skb2 = NULL;
 	int rc;
 
-	if (intrfc == ipx_primary_net && ntohs(ipx->ipx_dest.sock) == 0x451)
+	if (intrfc == primary && ntohs(ipx->ipx_dest.sock) == 0x451)
 		sock1 = ncp_connection_hack(intrfc, ipx);
 	if (!sock1)
 		/* No special socket found, forward the packet the normal way */
@@ -481,7 +489,7 @@ static int ipxitf_demux_socket(struct ipx_interface *intrfc,
 	 * 0x456(Diagnostic).
 	 */
 
-	if (ipx_primary_net && intrfc != ipx_primary_net) {
+	if (primary && intrfc != primary) {
 		const int dsock = ntohs(ipx->ipx_dest.sock);
 
 		if (dsock == 0x452 || dsock == 0x453 || dsock == 0x456)
@@ -489,7 +497,7 @@ static int ipxitf_demux_socket(struct ipx_interface *intrfc,
 			 * packet and route to the primary net interface via
 			 * ipxitf_send; however, we'll cheat and just demux it
 			 * here. */
-			sock2 = ipxitf_find_socket(ipx_primary_net,
+			sock2 = ipxitf_find_socket(primary,
 							ipx->ipx_dest.sock);
 	}
 
@@ -617,7 +625,7 @@ int ipxitf_send(struct ipx_interface *intrfc, struct sk_buff *skb, char *node)
 		 * To our own node, loop and free the original.
 		 * The internal net will receive on all node address.
 		 */
-		if (intrfc == ipx_internal_net ||
+		if (intrfc == intrfc->if_ipxn->internal_net ||
 		    !memcmp(intrfc->if_node, node, IPX_NODE_LEN)) {
 			/* Don't charge sender */
 			skb_orphan(skb);
@@ -721,7 +729,7 @@ static int ipxitf_rcv(struct ipx_interface *intrfc, struct sk_buff *skb)
 		if (skb->pkt_type == PACKET_HOST) {
 			skb = skb_unshare(skb, GFP_ATOMIC);
 			if (skb)
-				rc = ipxrtr_route_skb(skb);
+				rc = ipxrtr_route_skb(intrfc->if_ipxn, skb);
 			goto out_intrfc;
 		}
 
@@ -751,7 +759,8 @@ static void ipxitf_discover_netnum(struct ipx_interface *intrfc,
 	/* see if this is an intra packet: source_net == dest_net */
 	if (cb->ipx_source_net == cb->ipx_dest_net && cb->ipx_source_net) {
 		struct ipx_interface *i =
-				ipxitf_find_using_net(cb->ipx_source_net);
+				ipxitf_find_using_net(intrfc->if_ipxn,
+						      cb->ipx_source_net);
 		/* NB: NetWare servers lie about their hop count so we
 		 * dropped the test based on it. This is the best way
 		 * to determine this is a 0 hop count packet. */
@@ -798,6 +807,7 @@ static void ipxitf_discover_netnum(struct ipx_interface *intrfc,
 static int ipxitf_pprop(struct ipx_interface *intrfc, struct sk_buff *skb)
 {
 	struct ipxhdr *ipx = ipx_hdr(skb);
+	struct ipx_net *in = intrfc->if_ipxn;
 	int i, rc = -EINVAL;
 	struct ipx_interface *ifcs;
 	char *c;
@@ -813,7 +823,7 @@ static int ipxitf_pprop(struct ipx_interface *intrfc, struct sk_buff *skb)
 		goto out;
 	/* are we broadcasting this damn thing? */
 	rc = 0;
-	if (!sysctl_ipx_pprop_broadcasting)
+	if (!in->pprop_broadcasting)
 		goto out;
 	/* We do broadcast packet on the IPX_MAX_PPROP_HOPS hop, but we
 	 * process it locally. All previous hops broadcasted it, and process it
@@ -835,8 +845,8 @@ static int ipxitf_pprop(struct ipx_interface *intrfc, struct sk_buff *skb)
 	IPX_SKB_CB(skb)->last_hop.index = i;
 	IPX_SKB_CB(skb)->last_hop.netnum = intrfc->if_netnum;
 	/* xmit on all other interfaces... */
-	spin_lock_bh(&ipx_interfaces_lock);
-	list_for_each_entry(ifcs, &ipx_interfaces, node) {
+	spin_lock_bh(&in->interfaces_lock);
+	list_for_each_entry(ifcs, &in->interfaces, node) {
 		/* Except unconfigured interfaces */
 		if (!ifcs->if_netnum)
 			continue;
@@ -855,26 +865,29 @@ static int ipxitf_pprop(struct ipx_interface *intrfc, struct sk_buff *skb)
 
 			if (s) {
 				IPX_SKB_CB(s)->ipx_dest_net = ifcs->if_netnum;
-				ipxrtr_route_skb(s);
+				ipxrtr_route_skb(in, s);
 			}
 		}
 	}
-	spin_unlock_bh(&ipx_interfaces_lock);
+	spin_unlock_bh(&in->interfaces_lock);
 out:
 	return rc;
 }
 
 static void ipxitf_insert(struct ipx_interface *intrfc)
 {
-	spin_lock_bh(&ipx_interfaces_lock);
-	list_add_tail(&intrfc->node, &ipx_interfaces);
-	spin_unlock_bh(&ipx_interfaces_lock);
+	struct ipx_net *in = intrfc->if_ipxn;
 
-	if (ipxcfg_auto_select_primary && !ipx_primary_net)
-		ipx_primary_net = intrfc;
+	spin_lock_bh(&in->interfaces_lock);
+	list_add_tail(&intrfc->node, &in->interfaces);
+	spin_unlock_bh(&in->interfaces_lock);
+
+	if (in->auto_select_primary && !in->primary_net)
+		in->primary_net = intrfc;
 }
 
-static struct ipx_interface *ipxitf_alloc(struct net_device *dev, __be32 netnum,
+static struct ipx_interface *ipxitf_alloc(struct ipx_net *in,
+					  struct net_device *dev, __be32 netnum,
 					  __be16 dlink_type,
 					  struct datalink_proto *dlink,
 					  unsigned char internal,
@@ -890,6 +903,7 @@ static struct ipx_interface *ipxitf_alloc(struct net_device *dev, __be32 netnum,
 		intrfc->if_internal	= internal;
 		intrfc->if_ipx_offset	= ipx_offset;
 		intrfc->if_sknum	= IPX_MIN_EPHEMERAL_SOCKET;
+		intrfc->if_ipxn		= in;
 		INIT_HLIST_HEAD(&intrfc->if_sklist);
 		refcount_set(&intrfc->refcnt, 1);
 		spin_lock_init(&intrfc->if_sklist_lock);
@@ -898,31 +912,32 @@ static struct ipx_interface *ipxitf_alloc(struct net_device *dev, __be32 netnum,
 	return intrfc;
 }
 
-static int ipxitf_create_internal(struct ipx_interface_definition *idef)
+static int ipxitf_create_internal(struct ipx_net *in,
+				  struct ipx_interface_definition *idef)
 {
 	struct ipx_interface *intrfc;
 	int rc = -EEXIST;
 
 	/* Only one primary network allowed */
-	if (ipx_primary_net)
+	if (in->primary_net)
 		goto out;
 
 	/* Must have a valid network number */
 	rc = -EADDRNOTAVAIL;
 	if (!idef->ipx_network)
 		goto out;
-	intrfc = ipxitf_find_using_net(idef->ipx_network);
+	intrfc = ipxitf_find_using_net(in, idef->ipx_network);
 	rc = -EADDRINUSE;
 	if (intrfc) {
 		ipxitf_put(intrfc);
 		goto out;
 	}
-	intrfc = ipxitf_alloc(NULL, idef->ipx_network, 0, NULL, 1, 0);
+	intrfc = ipxitf_alloc(in, NULL, idef->ipx_network, 0, NULL, 1, 0);
 	rc = -EAGAIN;
 	if (!intrfc)
 		goto out;
 	memcpy((char *)&(intrfc->if_node), idef->ipx_node, IPX_NODE_LEN);
-	ipx_internal_net = ipx_primary_net = intrfc;
+	in->internal_net = in->primary_net = intrfc;
 	ipxitf_hold(intrfc);
 	ipxitf_insert(intrfc);
 
@@ -946,8 +961,9 @@ static __be16 ipx_map_frame_type(unsigned char type)
 	return rc;
 }
 
-static int ipxitf_create(struct ipx_interface_definition *idef)
+static int ipxitf_create(struct net *net, struct ipx_interface_definition *idef)
 {
+	struct ipx_net *in = ipx_pernet(net);
 	struct net_device *dev;
 	__be16 dlink_type = 0;
 	struct datalink_proto *datalink = NULL;
@@ -955,15 +971,15 @@ static int ipxitf_create(struct ipx_interface_definition *idef)
 	int rc;
 
 	if (idef->ipx_special == IPX_INTERNAL) {
-		rc = ipxitf_create_internal(idef);
+		rc = ipxitf_create_internal(in, idef);
 		goto out;
 	}
 
 	rc = -EEXIST;
-	if (idef->ipx_special == IPX_PRIMARY && ipx_primary_net)
+	if (idef->ipx_special == IPX_PRIMARY && in->primary_net)
 		goto out;
 
-	intrfc = ipxitf_find_using_net(idef->ipx_network);
+	intrfc = ipxitf_find_using_net(in, idef->ipx_network);
 	rc = -EADDRINUSE;
 	if (idef->ipx_network && intrfc) {
 		ipxitf_put(intrfc);
@@ -973,7 +989,7 @@ static int ipxitf_create(struct ipx_interface_definition *idef)
 	if (intrfc)
 		ipxitf_put(intrfc);
 
-	dev = dev_get_by_name(&init_net, idef->ipx_device);
+	dev = dev_get_by_name(net, idef->ipx_device);
 	rc = -ENODEV;
 	if (!dev)
 		goto out;
@@ -1016,10 +1032,10 @@ static int ipxitf_create(struct ipx_interface_definition *idef)
 	if (dev->addr_len > IPX_NODE_LEN)
 		goto out_dev;
 
-	intrfc = ipxitf_find_using_phys(dev, dlink_type);
+	intrfc = ipxitf_find_using_phys(in, dev, dlink_type);
 	if (!intrfc) {
 		/* Ok now create */
-		intrfc = ipxitf_alloc(dev, idef->ipx_network, dlink_type,
+		intrfc = ipxitf_alloc(in, dev, idef->ipx_network, dlink_type,
 				      datalink, 0, dev->hard_header_len +
 					datalink->header_length);
 		rc = -EAGAIN;
@@ -1027,7 +1043,7 @@ static int ipxitf_create(struct ipx_interface_definition *idef)
 			goto out_dev;
 		/* Setup primary if necessary */
 		if (idef->ipx_special == IPX_PRIMARY)
-			ipx_primary_net = intrfc;
+			in->primary_net = intrfc;
 		if (!memcmp(idef->ipx_node, "\000\000\000\000\000\000",
 			    IPX_NODE_LEN)) {
 			memset(intrfc->if_node, 0, IPX_NODE_LEN);
@@ -1055,17 +1071,18 @@ out:
 	return rc;
 }
 
-static int ipxitf_delete(struct ipx_interface_definition *idef)
+static int ipxitf_delete(struct net *net, struct ipx_interface_definition *idef)
 {
+	struct ipx_net *in = ipx_pernet(net);
 	struct net_device *dev = NULL;
 	__be16 dlink_type = 0;
 	struct ipx_interface *intrfc;
 	int rc = 0;
 
-	spin_lock_bh(&ipx_interfaces_lock);
+	spin_lock_bh(&in->interfaces_lock);
 	if (idef->ipx_special == IPX_INTERNAL) {
-		if (ipx_internal_net) {
-			__ipxitf_put(ipx_internal_net);
+		if (in->internal_net) {
+			__ipxitf_put(in->internal_net);
 			goto out;
 		}
 		rc = -ENOENT;
@@ -1077,12 +1094,12 @@ static int ipxitf_delete(struct ipx_interface_definition *idef)
 	if (!dlink_type)
 		goto out;
 
-	dev = __dev_get_by_name(&init_net, idef->ipx_device);
+	dev = __dev_get_by_name(net, idef->ipx_device);
 	rc = -ENODEV;
 	if (!dev)
 		goto out;
 
-	intrfc = __ipxitf_find_using_phys(dev, dlink_type);
+	intrfc = __ipxitf_find_using_phys(in, dev, dlink_type);
 	rc = -EINVAL;
 	if (!intrfc)
 		goto out;
@@ -1090,11 +1107,12 @@ static int ipxitf_delete(struct ipx_interface_definition *idef)
 
 	rc = 0;
 out:
-	spin_unlock_bh(&ipx_interfaces_lock);
+	spin_unlock_bh(&in->interfaces_lock);
 	return rc;
 }
 
-static struct ipx_interface *ipxitf_auto_create(struct net_device *dev,
+static struct ipx_interface *ipxitf_auto_create(struct ipx_net *in,
+						struct net_device *dev,
 						__be16 dlink_type)
 {
 	struct ipx_interface *intrfc = NULL;
@@ -1115,7 +1133,7 @@ static struct ipx_interface *ipxitf_auto_create(struct net_device *dev,
 	default:		goto out;
 	}
 
-	intrfc = ipxitf_alloc(dev, 0, dlink_type, datalink, 0,
+	intrfc = ipxitf_alloc(in, dev, 0, dlink_type, datalink, 0,
 				dev->hard_header_len + datalink->header_length);
 
 	if (intrfc) {
@@ -1132,8 +1150,9 @@ out:
 	return intrfc;
 }
 
-static int ipxitf_ioctl(unsigned int cmd, void __user *arg)
+static int ipxitf_ioctl(struct net *net, unsigned int cmd, void __user *arg)
 {
+	struct ipx_net *in = ipx_pernet(net);
 	int rc = -EINVAL;
 	struct ifreq ifr;
 	int val;
@@ -1158,9 +1177,9 @@ static int ipxitf_ioctl(unsigned int cmd, void __user *arg)
 		f.ipx_special = sipx->sipx_special;
 
 		if (sipx->sipx_action == IPX_DLTITF)
-			rc = ipxitf_delete(&f);
+			rc = ipxitf_delete(net, &f);
 		else
-			rc = ipxitf_create(&f);
+			rc = ipxitf_create(net, &f);
 		break;
 	}
 	case SIOCGIFADDR: {
@@ -1172,11 +1191,11 @@ static int ipxitf_ioctl(unsigned int cmd, void __user *arg)
 		if (copy_from_user(&ifr, arg, sizeof(ifr)))
 			break;
 		sipx = (struct sockaddr_ipx *)&ifr.ifr_addr;
-		dev  = __dev_get_by_name(&init_net, ifr.ifr_name);
+		dev  = __dev_get_by_name(net, ifr.ifr_name);
 		rc   = -ENODEV;
 		if (!dev)
 			break;
-		ipxif = ipxitf_find_using_phys(dev,
+		ipxif = ipxitf_find_using_phys(in, dev,
 					   ipx_map_frame_type(sipx->sipx_type));
 		rc = -EADDRNOTAVAIL;
 		if (!ipxif)
@@ -1197,14 +1216,14 @@ static int ipxitf_ioctl(unsigned int cmd, void __user *arg)
 		if (get_user(val, (unsigned char __user *) arg))
 			break;
 		rc = 0;
-		ipxcfg_auto_create_interfaces = val;
+		in->auto_create_interfaces = val;
 		break;
 	case SIOCAIPXPRISLT:
 		rc = -EFAULT;
 		if (get_user(val, (unsigned char __user *) arg))
 			break;
 		rc = 0;
-		ipxcfg_set_auto_select(val);
+		ipxcfg_set_auto_select(in, val);
 		break;
 	}
 
@@ -1362,9 +1381,6 @@ static int ipx_create(struct net *net, struct socket *sock, int protocol,
 	int rc = -ESOCKTNOSUPPORT;
 	struct sock *sk;
 
-	if (!net_eq(net, &init_net))
-		return -EAFNOSUPPORT;
-
 	/*
 	 * SPX support is not anymore in the kernel sources. If you want to
 	 * ressurrect it, completing it and making it understand shared skbs,
@@ -1437,6 +1453,7 @@ static int __ipx_bind(struct socket *sock,
 			struct sockaddr *uaddr, int addr_len)
 {
 	struct sock *sk = sock->sk;
+	struct ipx_net *in = ipx_pernet(sock_net(sk));
 	struct ipx_sock *ipxs = ipx_sk(sk);
 	struct ipx_interface *intrfc;
 	struct sockaddr_ipx *addr = (struct sockaddr_ipx *)uaddr;
@@ -1445,7 +1462,7 @@ static int __ipx_bind(struct socket *sock,
 	if (!sock_flag(sk, SOCK_ZAPPED) || addr_len != sizeof(struct sockaddr_ipx))
 		goto out;
 
-	intrfc = ipxitf_find_using_net(addr->sipx_network);
+	intrfc = ipxitf_find_using_net(in, addr->sipx_network);
 	rc = -EADDRNOTAVAIL;
 	if (!intrfc)
 		goto out;
@@ -1460,13 +1477,13 @@ static int __ipx_bind(struct socket *sock,
 	/* protect IPX system stuff like routing/sap */
 	rc = -EACCES;
 	if (ntohs(addr->sipx_port) < IPX_MIN_EPHEMERAL_SOCKET &&
-	    !capable(CAP_NET_ADMIN))
+	    !ns_capable(sock_net(sk)->user_ns, CAP_NET_ADMIN))
 		goto out_put;
 
 	ipxs->port = addr->sipx_port;
 
 #ifdef CONFIG_IPX_INTERN
-	if (intrfc == ipx_internal_net) {
+	if (intrfc == in->internal_net) {
 		/* The source address is to be set explicitly if the
 		 * socket is to be bound on the internal network. If a
 		 * node number 0 was specified, the default is used.
@@ -1593,9 +1610,10 @@ static int ipx_connect(struct socket *sock,
 
 	/* We can either connect to primary network or somewhere
 	 * we can route to */
-	rt = ipxrtr_lookup(addr->sipx_network);
+	rt = ipxrtr_lookup(ipx_pernet(sock_net(sk)), addr->sipx_network);
 	rc = -ENETUNREACH;
-	if (!rt && !(!addr->sipx_network && ipx_primary_net))
+	if (!rt && !(!addr->sipx_network &&
+		     ipx_pernet(sock_net(sk))->primary_net))
 		goto out;
 
 	ipxs->dest_addr.net  = addr->sipx_network;
@@ -1668,13 +1686,11 @@ out:
 static int ipx_rcv(struct sk_buff *skb, struct net_device *dev, struct packet_type *pt, struct net_device *orig_dev)
 {
 	/* NULL here for pt means the packet was looped back */
+	struct ipx_net *in = ipx_pernet(dev_net(dev));
 	struct ipx_interface *intrfc;
 	struct ipxhdr *ipx;
 	u16 ipx_pktsize;
 	int rc = 0;
-
-	if (!net_eq(dev_net(dev), &init_net))
-		goto drop;
 
 	/* Not ours */
 	if (skb->pkt_type == PACKET_OTHERHOST)
@@ -1703,11 +1719,11 @@ static int ipx_rcv(struct sk_buff *skb, struct net_device *dev, struct packet_ty
 	IPX_SKB_CB(skb)->ipx_source_net = ipx->ipx_source.net;
 
 	/* Determine what local ipx endpoint this is */
-	intrfc = ipxitf_find_using_phys(dev, pt->type);
+	intrfc = ipxitf_find_using_phys(in, dev, pt->type);
 	if (!intrfc) {
-		if (ipxcfg_auto_create_interfaces &&
+		if (in->auto_create_interfaces &&
 		   IPX_SKB_CB(skb)->ipx_dest_net) {
-			intrfc = ipxitf_auto_create(dev, pt->type);
+			intrfc = ipxitf_auto_create(in, dev, pt->type);
 			if (intrfc)
 				ipxitf_hold(intrfc);
 		}
@@ -1879,6 +1895,7 @@ static int ipx_ioctl(struct socket *sock, unsigned int cmd, unsigned long arg)
 	int rc = 0;
 	long amount = 0;
 	struct sock *sk = sock->sk;
+	struct net *net = sock_net(sk);
 	void __user *argp = (void __user *)arg;
 
 	lock_sock(sk);
@@ -1901,24 +1918,24 @@ static int ipx_ioctl(struct socket *sock, unsigned int cmd, unsigned long arg)
 	case SIOCADDRT:
 	case SIOCDELRT:
 		rc = -EPERM;
-		if (capable(CAP_NET_ADMIN))
-			rc = ipxrtr_ioctl(cmd, argp);
+		if (ns_capable(net->user_ns, CAP_NET_ADMIN))
+			rc = ipxrtr_ioctl(ipx_pernet(net), cmd, argp);
 		break;
 	case SIOCSIFADDR:
 	case SIOCAIPXITFCRT:
 	case SIOCAIPXPRISLT:
 		rc = -EPERM;
-		if (!capable(CAP_NET_ADMIN))
+		if (!ns_capable(net->user_ns, CAP_NET_ADMIN))
 			break;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5,14,0)
 		fallthrough;
 #endif
 		/* fallthrough */
 	case SIOCGIFADDR:
-		rc = ipxitf_ioctl(cmd, argp);
+		rc = ipxitf_ioctl(net, cmd, argp);
 		break;
 	case SIOCIPXCFGDATA:
-		rc = ipxcfg_get_config_data(argp);
+		rc = ipxcfg_get_config_data(ipx_pernet(net), argp);
 		break;
 	case SIOCIPXNCPCONN:
 		/*
@@ -1926,7 +1943,7 @@ static int ipx_ioctl(struct socket *sock, unsigned int cmd, unsigned long arg)
 		 * handed to us in arg.
 		 */
 		rc = -EPERM;
-		if (!capable(CAP_NET_ADMIN))
+		if (!ns_capable(net->user_ns, CAP_NET_ADMIN))
 			break;
 		rc = get_user(ipx_sk(sk)->ipx_ncp_conn,
 			      (const unsigned short __user *)argp);
@@ -2060,12 +2077,54 @@ static const char ipx_llc_err_msg[] __initconst =
 static const char ipx_snap_err_msg[] __initconst =
 	KERN_CRIT "IPX: Unable to register with SNAP\n";
 
+static int __net_init ipx_net_init(struct net *net)
+{
+	struct ipx_net *in = ipx_pernet(net);
+	int rc;
+
+	INIT_LIST_HEAD(&in->interfaces);
+	spin_lock_init(&in->interfaces_lock);
+	INIT_LIST_HEAD(&in->routes);
+	rwlock_init(&in->routes_lock);
+	in->pprop_broadcasting = 1;
+
+	rc = ipx_sysctl_init_net(net);
+	if (rc)
+		return rc;
+	rc = ipx_proc_init_net(net);
+	if (rc)
+		ipx_sysctl_exit_net(net);
+	return rc;
+}
+
+/* the devices of a namespace that goes away are down by now, and its sockets
+ * are gone, as they hold the namespace; what is left is the internal net */
+static void __net_exit ipx_net_exit(struct net *net)
+{
+	ipx_proc_exit_net(net);
+	ipx_sysctl_exit_net(net);
+	ipxitf_cleanup(ipx_pernet(net));
+}
+
+static struct pernet_operations ipx_net_ops = {
+	.init	= ipx_net_init,
+	.exit	= ipx_net_exit,
+	.id	= &ipx_net_id,
+	.size	= sizeof(struct ipx_net),
+};
+
 static int __init ipx_init(void)
 {
 	int rc = proto_register(&ipx_proto, 1);
 
 	if (rc != 0)
 		goto out;
+
+	rc = register_pernet_subsys(&ipx_net_ops);
+	if (rc != 0) {
+		proto_unregister(&ipx_proto);
+		goto out;
+	}
 
 	sock_register(&ipx_family_ops);
 
@@ -2090,20 +2149,15 @@ static int __init ipx_init(void)
 		printk(ipx_snap_err_msg);
 
 	register_netdevice_notifier(&ipx_dev_notifier);
-	ipx_register_sysctl();
-	ipx_proc_init();
 out:
 	return rc;
 }
 
 static void __exit ipx_proto_finito(void)
 {
-	ipx_proc_exit();
-	ipx_unregister_sysctl();
-
+	/* no new sockets, then no more device events */
+	sock_unregister(ipx_family_ops.family);
 	unregister_netdevice_notifier(&ipx_dev_notifier);
-
-	ipxitf_cleanup();
 
 	if (pSNAP_datalink) {
 		unregister_snap_client(pSNAP_datalink);
@@ -2127,8 +2181,9 @@ static void __exit ipx_proto_finito(void)
 		pEII_datalink = NULL;
 	}
 
+	/* every namespace's interfaces, routes, proc and sysctl entries */
+	unregister_pernet_subsys(&ipx_net_ops);
 	proto_unregister(&ipx_proto);
-	sock_unregister(ipx_family_ops.family);
 }
 
 module_init(ipx_init);

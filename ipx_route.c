@@ -16,30 +16,19 @@
 #include "net/ipx.h"
 #include <net/sock.h>
 
-LIST_HEAD(ipx_routes);
-DEFINE_RWLOCK(ipx_routes_lock);
-
-extern struct ipx_interface *ipx_internal_net;
-
-extern struct ipx_interface *ipxitf_find_using_net(__be32 net);
-extern int ipxitf_demux_socket(struct ipx_interface *intrfc,
-			       struct sk_buff *skb, int copy);
-extern int ipxitf_demux_socket(struct ipx_interface *intrfc,
-			       struct sk_buff *skb, int copy);
-
-struct ipx_route *ipxrtr_lookup(__be32 net)
+struct ipx_route *ipxrtr_lookup(struct ipx_net *in, __be32 net)
 {
 	struct ipx_route *r;
 
-	read_lock_bh(&ipx_routes_lock);
-	list_for_each_entry(r, &ipx_routes, node)
+	read_lock_bh(&in->routes_lock);
+	list_for_each_entry(r, &in->routes, node)
 		if (r->ir_net == net) {
 			ipxrtr_hold(r);
 			goto unlock;
 		}
 	r = NULL;
 unlock:
-	read_unlock_bh(&ipx_routes_lock);
+	read_unlock_bh(&in->routes_lock);
 	return r;
 }
 
@@ -49,11 +38,12 @@ unlock:
 int ipxrtr_add_route(__be32 network, struct ipx_interface *intrfc,
 		     unsigned char *node)
 {
+	struct ipx_net *in = intrfc->if_ipxn;
 	struct ipx_route *rt;
 	int rc;
 
 	/* Get a route structure; either existing or create */
-	rt = ipxrtr_lookup(network);
+	rt = ipxrtr_lookup(in, network);
 	if (!rt) {
 		rt = kmalloc(sizeof(*rt), GFP_ATOMIC);
 		rc = -EAGAIN;
@@ -62,12 +52,12 @@ int ipxrtr_add_route(__be32 network, struct ipx_interface *intrfc,
 
 		refcount_set(&rt->refcnt, 1);
 		ipxrtr_hold(rt);
-		write_lock_bh(&ipx_routes_lock);
-		list_add(&rt->node, &ipx_routes);
-		write_unlock_bh(&ipx_routes_lock);
+		write_lock_bh(&in->routes_lock);
+		list_add(&rt->node, &in->routes);
+		write_unlock_bh(&in->routes_lock);
 	} else {
 		rc = -EEXIST;
-		if (intrfc == ipx_internal_net)
+		if (intrfc == in->internal_net)
 			goto out_put;
 	}
 
@@ -90,24 +80,25 @@ out:
 
 void ipxrtr_del_routes(struct ipx_interface *intrfc)
 {
+	struct ipx_net *in = intrfc->if_ipxn;
 	struct ipx_route *r, *tmp;
 
-	write_lock_bh(&ipx_routes_lock);
-	list_for_each_entry_safe(r, tmp, &ipx_routes, node)
+	write_lock_bh(&in->routes_lock);
+	list_for_each_entry_safe(r, tmp, &in->routes, node)
 		if (r->ir_intrfc == intrfc) {
 			list_del(&r->node);
 			ipxrtr_put(r);
 		}
-	write_unlock_bh(&ipx_routes_lock);
+	write_unlock_bh(&in->routes_lock);
 }
 
-static int ipxrtr_create(struct ipx_route_definition *rd)
+static int ipxrtr_create(struct ipx_net *in, struct ipx_route_definition *rd)
 {
 	struct ipx_interface *intrfc;
 	int rc = -ENETUNREACH;
 
 	/* Find the appropriate interface */
-	intrfc = ipxitf_find_using_net(rd->ipx_router_network);
+	intrfc = ipxitf_find_using_net(in, rd->ipx_router_network);
 	if (!intrfc)
 		goto out;
 	rc = ipxrtr_add_route(rd->ipx_network, intrfc, rd->ipx_router_node);
@@ -116,13 +107,13 @@ out:
 	return rc;
 }
 
-static int ipxrtr_delete(__be32 net)
+static int ipxrtr_delete(struct ipx_net *in, __be32 net)
 {
 	struct ipx_route *r, *tmp;
 	int rc;
 
-	write_lock_bh(&ipx_routes_lock);
-	list_for_each_entry_safe(r, tmp, &ipx_routes, node)
+	write_lock_bh(&in->routes_lock);
+	list_for_each_entry_safe(r, tmp, &in->routes, node)
 		if (r->ir_net == net) {
 			/* Directly connected; can't lose route */
 			rc = -EPERM;
@@ -135,7 +126,7 @@ static int ipxrtr_delete(__be32 net)
 		}
 	rc = -ENOENT;
 out:
-	write_unlock_bh(&ipx_routes_lock);
+	write_unlock_bh(&in->routes_lock);
 	return rc;
 }
 
@@ -143,10 +134,10 @@ out:
  * The skb has to be unshared, we'll end up calling ipxitf_send, that'll
  * modify the packet
  */
-int ipxrtr_route_skb(struct sk_buff *skb)
+int ipxrtr_route_skb(struct ipx_net *in, struct sk_buff *skb)
 {
 	struct ipxhdr *ipx = ipx_hdr(skb);
-	struct ipx_route *r = ipxrtr_lookup(IPX_SKB_CB(skb)->ipx_dest_net);
+	struct ipx_route *r = ipxrtr_lookup(in, IPX_SKB_CB(skb)->ipx_dest_net);
 
 	if (!r) {	/* no known route */
 		kfree_skb(skb);
@@ -168,6 +159,7 @@ int ipxrtr_route_skb(struct sk_buff *skb)
 int ipxrtr_route_packet(struct sock *sk, struct sockaddr_ipx *usipx,
 			struct msghdr *msg, size_t len, int noblock)
 {
+	struct ipx_net *in = ipx_pernet(sock_net(sk));
 	struct sk_buff *skb;
 	struct ipx_sock *ipxs = ipx_sk(sk);
 	struct ipx_interface *intrfc;
@@ -178,11 +170,11 @@ int ipxrtr_route_packet(struct sock *sk, struct sockaddr_ipx *usipx,
 	int rc;
 
 	/* Find the appropriate interface on which to send packet */
-	if (!usipx->sipx_network && ipx_primary_net) {
-		usipx->sipx_network = ipx_primary_net->if_netnum;
-		intrfc = ipx_primary_net;
+	if (!usipx->sipx_network && in->primary_net) {
+		usipx->sipx_network = in->primary_net->if_netnum;
+		intrfc = in->primary_net;
 	} else {
-		rt = ipxrtr_lookup(usipx->sipx_network);
+		rt = ipxrtr_lookup(in, usipx->sipx_network);
 		rc = -ENETUNREACH;
 		if (!rt)
 			goto out;
@@ -256,7 +248,7 @@ out:
 /*
  * We use a normal struct rtentry for route handling
  */
-int ipxrtr_ioctl(unsigned int cmd, void __user *arg)
+int ipxrtr_ioctl(struct ipx_net *in, unsigned int cmd, void __user *arg)
 {
 	struct rtentry rt;	/* Use these to behave like 'other' stacks */
 	struct sockaddr_ipx *sg, *st;
@@ -276,14 +268,14 @@ int ipxrtr_ioctl(unsigned int cmd, void __user *arg)
 
 	switch (cmd) {
 	case SIOCDELRT:
-		rc = ipxrtr_delete(st->sipx_network);
+		rc = ipxrtr_delete(in, st->sipx_network);
 		break;
 	case SIOCADDRT: {
 		struct ipx_route_definition f;
 		f.ipx_network		= st->sipx_network;
 		f.ipx_router_network	= sg->sipx_network;
 		memcpy(f.ipx_router_node, sg->sipx_node, IPX_NODE_LEN);
-		rc = ipxrtr_create(&f);
+		rc = ipxrtr_create(in, &f);
 		break;
 	}
 	}

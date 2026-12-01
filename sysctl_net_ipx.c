@@ -8,6 +8,7 @@
  */
 
 #include <linux/mm.h>
+#include <linux/slab.h>
 #include <linux/sysctl.h>
 #include <linux/version.h>
 #include <net/net_namespace.h>
@@ -17,10 +18,10 @@
 #error This file should not be compiled without CONFIG_SYSCTL defined
 #endif
 
+/* the template; every namespace gets a copy pointing at its own value */
 static struct ctl_table ipx_table[] = {
 	{
 		.procname	= "ipx_pprop_broadcasting",
-		.data		= &sysctl_ipx_pprop_broadcasting,
 		.maxlen		= sizeof(int),
 		.mode		= 0644,
 		.proc_handler	= proc_dointvec,
@@ -30,14 +31,35 @@ static struct ctl_table ipx_table[] = {
 #endif
 };
 
-static struct ctl_table_header *ipx_table_header;
-
-void ipx_register_sysctl(void)
+int ipx_sysctl_init_net(struct net *net)
 {
-	ipx_table_header = register_net_sysctl(&init_net, "net/ipx", ipx_table);
+	struct ipx_net *in = ipx_pernet(net);
+	struct ctl_table *t;
+
+	t = kmemdup(ipx_table, sizeof(ipx_table), GFP_KERNEL);
+	if (!t)
+		return -ENOMEM;
+	t[0].data = &in->pprop_broadcasting;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,5,0)
+	in->sysctl_header = register_net_sysctl_sz(net, "net/ipx", t,
+						   ARRAY_SIZE(ipx_table));
+#else
+	in->sysctl_header = register_net_sysctl(net, "net/ipx", t);
+#endif
+	if (!in->sysctl_header) {
+		kfree(t);
+		return -ENOMEM;
+	}
+	in->sysctl_table = t;
+	return 0;
 }
 
-void ipx_unregister_sysctl(void)
+void ipx_sysctl_exit_net(struct net *net)
 {
-	unregister_net_sysctl_table(ipx_table_header);
+	struct ipx_net *in = ipx_pernet(net);
+
+	unregister_net_sysctl_table(in->sysctl_header);
+	kfree(in->sysctl_table);
+	in->sysctl_header = NULL;
+	in->sysctl_table = NULL;
 }

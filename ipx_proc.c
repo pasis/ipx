@@ -25,27 +25,36 @@ static kuid_t ipx_get_socket_uid(struct sock *sk)
 #endif
 }
 
+/* the IPX state of the namespace the proc file was opened in */
+static struct ipx_net *ipx_seq_net(struct seq_file *seq)
+{
+	return ipx_pernet(seq_file_net(seq));
+}
+
 static void *ipx_seq_interface_start(struct seq_file *seq, loff_t *pos)
 {
-	spin_lock_bh(&ipx_interfaces_lock);
-	return seq_list_start_head(&ipx_interfaces, *pos);
+	struct ipx_net *in = ipx_seq_net(seq);
+
+	spin_lock_bh(&in->interfaces_lock);
+	return seq_list_start_head(&in->interfaces, *pos);
 }
 
 static void *ipx_seq_interface_next(struct seq_file *seq, void *v, loff_t *pos)
 {
-	return seq_list_next(v, &ipx_interfaces, pos);
+	return seq_list_next(v, &ipx_seq_net(seq)->interfaces, pos);
 }
 
 static void ipx_seq_interface_stop(struct seq_file *seq, void *v)
 {
-	spin_unlock_bh(&ipx_interfaces_lock);
+	spin_unlock_bh(&ipx_seq_net(seq)->interfaces_lock);
 }
 
 static int ipx_seq_interface_show(struct seq_file *seq, void *v)
 {
+	struct ipx_net *in = ipx_seq_net(seq);
 	struct ipx_interface *i;
 
-	if (v == &ipx_interfaces) {
+	if (v == &in->interfaces) {
 		seq_puts(seq, "Network    Node_Address   Primary  Device     "
 			      "Frame_Type");
 #ifdef IPX_REFCNT_DEBUG
@@ -60,7 +69,7 @@ static int ipx_seq_interface_show(struct seq_file *seq, void *v)
 	seq_printf(seq, "%02X%02X%02X%02X%02X%02X   ",
 			i->if_node[0], i->if_node[1], i->if_node[2],
 			i->if_node[3], i->if_node[4], i->if_node[5]);
-	seq_printf(seq, "%-9s", i == ipx_primary_net ? "Yes" : "No");
+	seq_printf(seq, "%-9s", i == in->primary_net ? "Yes" : "No");
 	seq_printf(seq, "%-10s ", ipx_device_name(i));
 	seq_printf(seq, "%-9s", ipx_frame_name(i->if_dlink_type));
 #ifdef IPX_REFCNT_DEBUG
@@ -73,25 +82,27 @@ out:
 
 static void *ipx_seq_route_start(struct seq_file *seq, loff_t *pos)
 {
-	read_lock_bh(&ipx_routes_lock);
-	return seq_list_start_head(&ipx_routes, *pos);
+	struct ipx_net *in = ipx_seq_net(seq);
+
+	read_lock_bh(&in->routes_lock);
+	return seq_list_start_head(&in->routes, *pos);
 }
 
 static void *ipx_seq_route_next(struct seq_file *seq, void *v, loff_t *pos)
 {
-	return seq_list_next(v, &ipx_routes, pos);
+	return seq_list_next(v, &ipx_seq_net(seq)->routes, pos);
 }
 
 static void ipx_seq_route_stop(struct seq_file *seq, void *v)
 {
-	read_unlock_bh(&ipx_routes_lock);
+	read_unlock_bh(&ipx_seq_net(seq)->routes_lock);
 }
 
 static int ipx_seq_route_show(struct seq_file *seq, void *v)
 {
 	struct ipx_route *rt;
 
-	if (v == &ipx_routes) {
+	if (v == &ipx_seq_net(seq)->routes) {
 		seq_puts(seq, "Network    Router_Net   Router_Node\n");
 		goto out;
 	}
@@ -111,12 +122,13 @@ out:
 	return 0;
 }
 
-static __inline__ struct sock *ipx_get_socket_idx(loff_t pos)
+static __inline__ struct sock *ipx_get_socket_idx(struct ipx_net *in,
+						  loff_t pos)
 {
 	struct sock *s = NULL;
 	struct ipx_interface *i;
 
-	list_for_each_entry(i, &ipx_interfaces, node) {
+	list_for_each_entry(i, &in->interfaces, node) {
 		spin_lock_bh(&i->if_sklist_lock);
 		sk_for_each(s, &i->if_sklist) {
 			if (!pos)
@@ -137,14 +149,16 @@ found:
 
 static void *ipx_seq_socket_start(struct seq_file *seq, loff_t *pos)
 {
+	struct ipx_net *in = ipx_seq_net(seq);
 	loff_t l = *pos;
 
-	spin_lock_bh(&ipx_interfaces_lock);
-	return l ? ipx_get_socket_idx(--l) : SEQ_START_TOKEN;
+	spin_lock_bh(&in->interfaces_lock);
+	return l ? ipx_get_socket_idx(in, --l) : SEQ_START_TOKEN;
 }
 
 static void *ipx_seq_socket_next(struct seq_file *seq, void *v, loff_t *pos)
 {
+	struct ipx_net *in = ipx_seq_net(seq);
 	struct sock* sk, *next;
 	struct ipx_interface *i;
 	struct ipx_sock *ipxs;
@@ -152,7 +166,7 @@ static void *ipx_seq_socket_next(struct seq_file *seq, void *v, loff_t *pos)
 	++*pos;
 	if (v == SEQ_START_TOKEN) {
 		sk = NULL;
-		i = ipx_interfaces_head();
+		i = ipx_interfaces_head(in);
 		if (!i)
 			goto out;
 		sk = sk_head(&i->if_sklist);
@@ -171,7 +185,7 @@ static void *ipx_seq_socket_next(struct seq_file *seq, void *v, loff_t *pos)
 	spin_unlock_bh(&i->if_sklist_lock);
 	sk = NULL;
 	for (;;) {
-		if (i->node.next == &ipx_interfaces)
+		if (i->node.next == &in->interfaces)
 			break;
 		i = list_entry(i->node.next, struct ipx_interface, node);
 		spin_lock_bh(&i->if_sklist_lock);
@@ -254,117 +268,41 @@ static const struct seq_operations ipx_seq_socket_ops = {
 	.show   = ipx_seq_socket_show,
 };
 
-static int ipx_seq_route_open(struct inode *inode, struct file *file)
+int ipx_proc_init_net(struct net *net)
 {
-	return seq_open(file, &ipx_seq_route_ops);
+	struct ipx_net *in = ipx_pernet(net);
+	struct proc_dir_entry *d;
+
+	d = proc_net_mkdir(net, "ipx", net->proc_net);
+	if (!d)
+		return -ENOMEM;
+	if (!proc_create_net("interface", 0444, d, &ipx_seq_interface_ops,
+			     sizeof(struct seq_net_private)) ||
+	    !proc_create_net("route", 0444, d, &ipx_seq_route_ops,
+			     sizeof(struct seq_net_private)) ||
+	    !proc_create_net("socket", 0444, d, &ipx_seq_socket_ops,
+			     sizeof(struct seq_net_private))) {
+		remove_proc_subtree("ipx", net->proc_net);
+		return -ENOMEM;
+	}
+	in->proc_dir = d;
+	return 0;
 }
 
-static int ipx_seq_interface_open(struct inode *inode, struct file *file)
+void ipx_proc_exit_net(struct net *net)
 {
-	return seq_open(file, &ipx_seq_interface_ops);
-}
-
-static int ipx_seq_socket_open(struct inode *inode, struct file *file)
-{
-	return seq_open(file, &ipx_seq_socket_ops);
-}
-
-#if LINUX_VERSION_CODE < KERNEL_VERSION(5,6,0)
-static const struct file_operations ipx_seq_interface_fops = {
-	.open           = ipx_seq_interface_open,
-	.read           = seq_read,
-	.llseek         = seq_lseek,
-	.release        = seq_release,
-};
-
-static const struct file_operations ipx_seq_route_fops = {
-	.open           = ipx_seq_route_open,
-	.read           = seq_read,
-	.llseek         = seq_lseek,
-	.release        = seq_release,
-};
-
-static const struct file_operations ipx_seq_socket_fops = {
-	.open           = ipx_seq_socket_open,
-	.read           = seq_read,
-	.llseek         = seq_lseek,
-	.release        = seq_release,
-};
-#else
-static const struct proc_ops ipx_seq_interface_fops = {
-	.proc_open      = ipx_seq_interface_open,
-	.proc_read      = seq_read,
-	.proc_lseek     = seq_lseek,
-	.proc_release   = seq_release,
-};
-
-static const struct proc_ops ipx_seq_route_fops = {
-	.proc_open      = ipx_seq_route_open,
-	.proc_read      = seq_read,
-	.proc_lseek     = seq_lseek,
-	.proc_release   = seq_release,
-};
-
-static const struct proc_ops ipx_seq_socket_fops = {
-	.proc_open      = ipx_seq_socket_open,
-	.proc_read      = seq_read,
-	.proc_lseek     = seq_lseek,
-	.proc_release   = seq_release,
-};
-#endif
-
-static struct proc_dir_entry *ipx_proc_dir;
-
-int __init ipx_proc_init(void)
-{
-	struct proc_dir_entry *p;
-	int rc = -ENOMEM;
-
-	ipx_proc_dir = proc_mkdir("ipx", init_net.proc_net);
-
-	if (!ipx_proc_dir)
-		goto out;
-	p = proc_create("interface", S_IRUGO,
-			ipx_proc_dir, &ipx_seq_interface_fops);
-	if (!p)
-		goto out_interface;
-
-	p = proc_create("route", S_IRUGO, ipx_proc_dir, &ipx_seq_route_fops);
-	if (!p)
-		goto out_route;
-
-	p = proc_create("socket", S_IRUGO, ipx_proc_dir, &ipx_seq_socket_fops);
-	if (!p)
-		goto out_socket;
-
-	rc = 0;
-out:
-	return rc;
-out_socket:
-	remove_proc_entry("route", ipx_proc_dir);
-out_route:
-	remove_proc_entry("interface", ipx_proc_dir);
-out_interface:
-	remove_proc_entry("ipx", init_net.proc_net);
-	goto out;
-}
-
-void __exit ipx_proc_exit(void)
-{
-	remove_proc_entry("interface", ipx_proc_dir);
-	remove_proc_entry("route", ipx_proc_dir);
-	remove_proc_entry("socket", ipx_proc_dir);
-	remove_proc_entry("ipx", init_net.proc_net);
+	remove_proc_subtree("ipx", net->proc_net);
+	ipx_pernet(net)->proc_dir = NULL;
 }
 
 #else /* CONFIG_PROC_FS */
 
-int __init ipx_proc_init(void)
+int ipx_proc_init_net(struct net *net)
 {
 	return 0;
 }
 
-void __exit ipx_proc_exit(void)
+void ipx_proc_exit_net(struct net *net)
 {
 }
 

@@ -50,8 +50,35 @@ struct ipxhdr {
 	struct ipx_address	ipx_source __packed;
 };
 
-/* From af_ipx.c */
-extern int sysctl_ipx_pprop_broadcasting;
+struct ipx_interface;
+struct ctl_table;
+struct ctl_table_header;
+struct proc_dir_entry;
+
+/*
+ * The IPX state of one network namespace: its interfaces, its routes and its
+ * settings.  Every namespace has its own, so a container gets an IPX stack of
+ * its own, as it gets its own IPv4.
+ */
+struct ipx_net {
+	struct list_head	interfaces;
+	spinlock_t		interfaces_lock;
+	struct ipx_interface	*primary_net;
+	struct ipx_interface	*internal_net;
+
+	struct list_head	routes;
+	rwlock_t		routes_lock;
+
+	char			auto_select_primary;
+	char			auto_create_interfaces;
+	int			pprop_broadcasting;
+
+	struct ctl_table	*sysctl_table;
+	struct ctl_table_header	*sysctl_header;
+	struct proc_dir_entry	*proc_dir;
+};
+
+struct ipx_net *ipx_pernet(struct net *net);
 
 static __inline__ struct ipxhdr *ipx_hdr(struct sk_buff *skb)
 {
@@ -79,7 +106,8 @@ struct ipx_interface {
 	unsigned char		if_internal;
 	unsigned char		if_primary;
 	
-	struct list_head	node; /* node in ipx_interfaces list */
+	struct list_head	node; /* node in the namespace's interfaces */
+	struct ipx_net		*if_ipxn; /* the namespace's IPX state */
 };
 
 struct ipx_route {
@@ -87,7 +115,7 @@ struct ipx_route {
 	struct ipx_interface	*ir_intrfc;
 	unsigned char		ir_routed;
 	unsigned char		ir_router_node[IPX_NODE_LEN];
-	struct list_head	node; /* node in ipx_routes list */
+	struct list_head	node; /* node in the namespace's routes */
 	refcount_t		refcnt;
 };
 
@@ -130,17 +158,12 @@ static inline struct ipx_sock *ipx_sk(struct sock *sk)
 #define IPX_MIN_EPHEMERAL_SOCKET	0x4000
 #define IPX_MAX_EPHEMERAL_SOCKET	0x7fff
 
-extern struct list_head ipx_routes;
-extern rwlock_t ipx_routes_lock;
+struct ipx_interface *ipx_interfaces_head(struct ipx_net *in);
 
-extern struct list_head ipx_interfaces;
-struct ipx_interface *ipx_interfaces_head(void);
-extern spinlock_t ipx_interfaces_lock;
-
-extern struct ipx_interface *ipx_primary_net;
-
-int ipx_proc_init(void);
-void ipx_proc_exit(void);
+int ipx_proc_init_net(struct net *net);
+void ipx_proc_exit_net(struct net *net);
+int ipx_sysctl_init_net(struct net *net);
+void ipx_sysctl_exit_net(struct net *net);
 
 const char *ipx_frame_name(__be16);
 const char *ipx_device_name(struct ipx_interface *intrfc);
@@ -151,7 +174,7 @@ static __inline__ void ipxitf_hold(struct ipx_interface *intrfc)
 }
 
 void ipxitf_down(struct ipx_interface *intrfc);
-struct ipx_interface *ipxitf_find_using_net(__be32 net);
+struct ipx_interface *ipxitf_find_using_net(struct ipx_net *in, __be32 net);
 int ipxitf_send(struct ipx_interface *intrfc, struct sk_buff *skb, char *node);
 __be16 ipx_cksum(struct ipxhdr *packet, int length);
 int ipxrtr_add_route(__be32 network, struct ipx_interface *intrfc,
@@ -159,9 +182,9 @@ int ipxrtr_add_route(__be32 network, struct ipx_interface *intrfc,
 void ipxrtr_del_routes(struct ipx_interface *intrfc);
 int ipxrtr_route_packet(struct sock *sk, struct sockaddr_ipx *usipx,
 			struct msghdr *msg, size_t len, int noblock);
-int ipxrtr_route_skb(struct sk_buff *skb);
-struct ipx_route *ipxrtr_lookup(__be32 net);
-int ipxrtr_ioctl(unsigned int cmd, void __user *arg);
+int ipxrtr_route_skb(struct ipx_net *in, struct sk_buff *skb);
+struct ipx_route *ipxrtr_lookup(struct ipx_net *in, __be32 net);
+int ipxrtr_ioctl(struct ipx_net *in, unsigned int cmd, void __user *arg);
 
 static __inline__ void ipxitf_put(struct ipx_interface *intrfc)
 {
