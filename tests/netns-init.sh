@@ -48,6 +48,23 @@ ip netns exec e ipxtest send 200 02000000000f 5003 $fr-e-to-f
 wait
 ip netns del e; ip netns del f
 done
+echo "== /proc/net/ipx/socket read in small chunks (lock leak regression)"
+ip netns add g
+ip link add xg type veth peer name xh
+ip link set xg netns g
+ip -n g link set xg address 02:00:00:00:00:1a up; ip -n g link set lo up
+ip link set xh netns g; ip -n g link set xh address 02:00:00:00:00:1b up
+ip netns exec g ipx_interface add -p xg EtherII 0x300
+ip netns exec g ipx_interface add xh EtherII 0x301
+ip netns exec g ipxtest hold 300 40 20 &
+ip netns exec g ipxtest hold 301 40 20 &
+sleep 2
+for i in 1 2 3; do for bs in 1 7 100 1024 4096; do ip netns exec g ipxtest chunk /proc/net/ipx/socket $bs; done; done
+ip netns exec g ipxtest chunk /proc/net/ipx/interface 10
+ip netns exec g ipxtest chunk /proc/net/ipx/route 10
+kill %1 %2 2>/dev/null; wait
+ip netns exec g ipxtest chunk /proc/net/ipx/socket 1
+ip netns del g
 echo "== delete ns a, then b (a still has a bound-and-closed history)"
 ip netns del a; ip netns del b; sleep 2
 echo "== rmmod"; rmmod ipx && echo "RMMOD OK"

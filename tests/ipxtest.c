@@ -1,10 +1,13 @@
-/* ipxtest recv NET PORT | ipxtest send NET NODE(12 hex) PORT MSG */
+/* ipxtest recv NET PORT | ipxtest send NET NODE(12 hex) PORT MSG
+ * ipxtest hold NET COUNT SECONDS   (bind COUNT sockets, then sleep)
+ * ipxtest chunk FILE SIZE          (read FILE in SIZE-byte read() calls, print line count) */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/socket.h>
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netipx/ipx.h>
 
 int main(int argc, char **argv)
@@ -37,6 +40,31 @@ int main(int argc, char **argv)
 		if (sendto(s, argv[5], strlen(argv[5]), 0, (void *)&a, sizeof(a)) < 0) { perror("send"); return 1; }
 		printf("SENT\n");
 		return 0;
+	}
+	if (argc == 5 && !strcmp(argv[1], "hold")) {
+		int n = atoi(argv[3]);
+		for (int i = 0; i < n; i++) {
+			int t = socket(AF_IPX, SOCK_DGRAM, 0);
+			struct sockaddr_ipx h = { .sipx_family = AF_IPX };
+			h.sipx_network = htonl(strtoul(argv[2], 0, 16));
+			if (t < 0 || bind(t, (void *)&h, sizeof(h))) { perror("hold bind"); return 1; }
+		}
+		printf("HOLD %d\n", n);
+		fflush(stdout);
+		sleep(atoi(argv[4]));
+		return 0;
+	}
+	if (argc == 4 && !strcmp(argv[1], "chunk")) {
+		int fd = open(argv[2], O_RDONLY), lines = 0;
+		size_t sz = strtoul(argv[3], 0, 0);
+		char *b = malloc(sz);
+		ssize_t r;
+		if (fd < 0 || !b) { perror("chunk"); return 1; }
+		while ((r = read(fd, b, sz)) > 0)
+			for (ssize_t k = 0; k < r; k++)
+				lines += b[k] == '\n';
+		printf("CHUNK %zu LINES %d\n", sz, lines);
+		return r < 0;
 	}
 	if (argc == 2 && !strcmp(argv[1], "probe")) { printf("SOCKET OK\n"); return 0; }
 	return 2;

@@ -122,29 +122,39 @@ out:
 	return 0;
 }
 
-static __inline__ struct sock *ipx_get_socket_idx(struct ipx_net *in,
-						  loff_t pos)
+/*
+ * Socket iteration: whenever the iterator stands on a socket, the
+ * if_sklist_lock of that socket's interface is held (inside the
+ * interfaces_lock taken in start).  stop releases both, so a read()
+ * that ends in the middle of the list leaves no lock behind.
+ */
+static struct sock *ipx_seq_socket_from(struct ipx_net *in,
+					struct ipx_interface *i)
 {
-	struct sock *s = NULL;
+	list_for_each_entry_from(i, &in->interfaces, node) {
+		spin_lock_bh(&i->if_sklist_lock);
+		if (!hlist_empty(&i->if_sklist))
+			return sk_head(&i->if_sklist);
+		spin_unlock_bh(&i->if_sklist_lock);
+	}
+	return NULL;
+}
+
+static struct sock *ipx_get_socket_idx(struct ipx_net *in, loff_t pos)
+{
 	struct ipx_interface *i;
+	struct sock *s;
 
 	list_for_each_entry(i, &in->interfaces, node) {
 		spin_lock_bh(&i->if_sklist_lock);
 		sk_for_each(s, &i->if_sklist) {
 			if (!pos)
-				break;
+				return s;
 			--pos;
 		}
 		spin_unlock_bh(&i->if_sklist_lock);
-		if (!pos) {
-			if (s)
-				goto found;
-			break;
-		}
 	}
-	s = NULL;
-found:
-	return s;
+	return NULL;
 }
 
 static void *ipx_seq_socket_start(struct seq_file *seq, loff_t *pos)
@@ -159,44 +169,26 @@ static void *ipx_seq_socket_start(struct seq_file *seq, loff_t *pos)
 static void *ipx_seq_socket_next(struct seq_file *seq, void *v, loff_t *pos)
 {
 	struct ipx_net *in = ipx_seq_net(seq);
-	struct sock* sk, *next;
 	struct ipx_interface *i;
-	struct ipx_sock *ipxs;
+	struct sock *next;
 
 	++*pos;
-	if (v == SEQ_START_TOKEN) {
-		sk = NULL;
-		i = ipx_interfaces_head(in);
-		if (!i)
-			goto out;
-		sk = sk_head(&i->if_sklist);
-		if (sk)
-			spin_lock_bh(&i->if_sklist_lock);
-		goto out;
-	}
-	sk = v;
-	next = sk_next(sk);
-	if (next) {
-		sk = next;
-		goto out;
-	}
-	ipxs = ipx_sk(sk);
-	i = ipxs->intrfc;
+	if (v == SEQ_START_TOKEN)
+		return ipx_seq_socket_from(in, list_first_entry(&in->interfaces,
+					struct ipx_interface, node));
+	next = sk_next(v);
+	if (next)
+		return next;
+	i = ipx_sk(v)->intrfc;
 	spin_unlock_bh(&i->if_sklist_lock);
-	sk = NULL;
-	for (;;) {
-		if (i->node.next == &in->interfaces)
-			break;
-		i = list_entry(i->node.next, struct ipx_interface, node);
-		spin_lock_bh(&i->if_sklist_lock);
-		if (!hlist_empty(&i->if_sklist)) {
-			sk = sk_head(&i->if_sklist);
-			break;
-		}
-		spin_unlock_bh(&i->if_sklist_lock);
-	}
-out:
-	return sk;
+	return ipx_seq_socket_from(in, list_next_entry(i, node));
+}
+
+static void ipx_seq_socket_stop(struct seq_file *seq, void *v)
+{
+	if (v && v != SEQ_START_TOKEN)
+		spin_unlock_bh(&ipx_sk(v)->intrfc->if_sklist_lock);
+	spin_unlock_bh(&ipx_seq_net(seq)->interfaces_lock);
 }
 
 static int ipx_seq_socket_show(struct seq_file *seq, void *v)
@@ -264,7 +256,7 @@ static const struct seq_operations ipx_seq_route_ops = {
 static const struct seq_operations ipx_seq_socket_ops = {
 	.start  = ipx_seq_socket_start,
 	.next   = ipx_seq_socket_next,
-	.stop   = ipx_seq_interface_stop,
+	.stop   = ipx_seq_socket_stop,
 	.show   = ipx_seq_socket_show,
 };
 
