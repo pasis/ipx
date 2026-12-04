@@ -15,3 +15,22 @@ https://github.com/EnzephaloN/ncpfs-module.
 
 The source code has been copied from Linux kernel and distributed under GPL-2.0
 license.
+
+Network namespaces
+------------------
+
+Every network namespace has its own IPX state: interfaces, the primary and
+internal network, routes, the auto-create/auto-select settings,
+/proc/net/ipx/* and /proc/sys/net/ipx/ipx_pprop_broadcasting.  A container
+with its own network namespace (Docker, LXC, `ip netns`) can therefore run
+its own IPX stack, e.g. on a veth or macvlan device, with network numbers
+that may also be used in other namespaces.  Configuring it needs
+CAP_NET_ADMIN in the user namespace that owns the network namespace.
+
+All frame types (Ethernet II, 802.2, SNAP, 802.3) work inside a namespace.
+
+tests/netns-init.sh is the /init of a small initramfs that checks this in a
+VM: two namespaces joined by veth pairs exchange datagrams (tests/ipxtest.c)
+over every frame type, the same network numbers are used in several
+namespaces at once, the initial namespace sees none of them, and the
+namespaces are deleted and the module removed at the end.
